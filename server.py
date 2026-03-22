@@ -1,0 +1,475 @@
+"""
+FastAPI backend — serves live data to the Next.js dashboard.
+Runs on http://localhost:8000
+
+Endpoints:
+  GET  /api/assets                    — list of supported assets
+  GET  /api/models                    — list of available Claude models
+  GET  /api/market/{asset}            — current Polymarket market for asset
+  GET  /api/price/{asset}             — price + candles + indicators for asset
+  GET  /api/signals/{asset}           — alpha signals for asset
+  GET  /api/predictions?asset=BTC&limit=20
+  POST /api/predict?asset=BTC&dry_run=true&model=claude-opus-4-6
+  GET  /api/status                    — bot status + per-asset latest predictions
+"""
+import anyio
+import asyncio
+import json
+import os
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
+
+import price_data
+import polymarket as pm
+import signals as sig_mod
+from agent import AVAILABLE_MODELS, DEFAULT_MODEL, run_prediction
+from config import ENABLE_TRADING, BET_AMOUNT_USDC, ASSETS
+
+# ──────────────────────────────────────────────
+# Shared state — keyed by asset
+# ──────────────────────────────────────────────
+
+_ASSET_KEYS = list(ASSETS.keys())  # ["BTC", "ETH", "SOL"]
+
+def _empty_asset_state():
+    return {
+        "market": None,
+        "price": None,
+        "indicators": {},
+        "candles": [],
+        "chainlink_signal": None,
+        "clob_signal": None,
+        "latest_prediction": None,
+    }
+
+_state = {
+    "assets": {a: _empty_asset_state() for a in _ASSET_KEYS},
+    "prediction_running": {},   # {asset: bool}
+    "last_data_refresh": None,
+    "last_signal_refresh": None,
+    "selected_model": DEFAULT_MODEL,
+    "llm_enabled": True,        # enable/disable LLM predictions entirely
+    "refresh_interval": 5,      # seconds between market/price refresh cycles
+    "auto_predict": False,      # fire predictions automatically each window
+    "auto_predict_offset": 90,  # seconds before window close to trigger (default 90s)
+    "auto_predict_dry_run": True,  # dry_run mode for auto-predictions
+    "bet_amount_usdc": BET_AMOUNT_USDC,  # USDC per bet (runtime-configurable)
+    "min_trade_confidence": 0.65,       # minimum confidence to place a real bet
+    "_last_auto_window": {},    # {asset: last window ts triggered}
+    "asset_config": {},         # {asset: {predict: bool, trade: bool}}
+}
+for a in _ASSET_KEYS:
+    _state["prediction_running"][a] = False
+    _state["_last_auto_window"][a] = 0
+    _state["asset_config"][a] = {"predict": True, "trade": True}
+
+PREDICTIONS_FILE = "predictions.jsonl"
+
+
+# ──────────────────────────────────────────────
+# Background data refresh
+# ──────────────────────────────────────────────
+
+async def _refresh_prices_one(asset: str):
+    """Refresh candles + spot price (every 5 s)."""
+    try:
+        candles, price = await asyncio.gather(
+            price_data.get_candles(asset, "5m", 50),
+            price_data.get_current_price(asset),
+        )
+        _state["assets"][asset]["candles"] = candles
+        _state["assets"][asset]["price"] = price
+        _state["assets"][asset]["indicators"] = price_data.compute_indicators(candles)
+    except Exception as e:
+        print(f"[refresh/price/{asset}] {e}")
+
+
+async def _refresh_market_one(asset: str):
+    """
+    Refresh Polymarket CLOB prices for a single asset (every 5 s).
+    Uses live CLOB spread for real-time bid/ask mid, not stale Gamma outcomePrices.
+    Re-discovers the market slug only when the resolution timestamp has passed.
+    """
+    try:
+        current_market = _state["assets"][asset]["market"]
+        now_ts = int(__import__("time").time())
+
+        # Re-discover when: no market cached, or cached market has already resolved,
+        # or cached market is further ahead than the nearest expected window
+        # (e.g., server cached a future market before the correct one was available).
+        res_ts = current_market.get("resolution_ts") if current_market else None
+        expected_next = pm.next_5m_window_ts()
+        cached_too_far = res_ts and res_ts > pm.next_5m_window_ts()
+        needs_rediscovery = not current_market or not res_ts or now_ts >= res_ts or cached_too_far
+        if needs_rediscovery:
+            market = await anyio.to_thread.run_sync(lambda: pm.find_market(asset))
+            # If re-discovery still returns an expired market (API lag), discard it
+            if market and market.get("resolution_ts", 0) < now_ts:
+                market = None
+        else:
+            market = current_market
+
+        if market:
+            # Always enrich with live CLOB prices — this is the real-time part
+            market = await anyio.to_thread.run_sync(
+                lambda: pm.enrich_market_with_clob_prices(market)
+            )
+
+        _state["assets"][asset]["market"] = market
+    except Exception as e:
+        print(f"[refresh/market/{asset}] {e}")
+
+
+async def _refresh_signals_one(asset: str):
+    """Refresh Chainlink + CLOB signals for a single asset."""
+    try:
+        chainlink_sig = await sig_mod.get_chainlink_discrepancy_signal(asset)
+        _state["assets"][asset]["chainlink_signal"] = chainlink_sig
+    except Exception as e:
+        print(f"[signals/chainlink/{asset}] {e}")
+
+    market = _state["assets"][asset]["market"]
+    if market:
+        try:
+            clob_sig = await sig_mod.get_clob_imbalance_signal(market, asset)
+            _state["assets"][asset]["clob_signal"] = clob_sig
+        except Exception as e:
+            print(f"[signals/clob/{asset}] {e}")
+
+
+async def _refresh_loop():
+    """
+    Tight refresh loop:
+      Every 5 s  — spot price + CLOB market prices (real-time odds)
+      Every 30 s — candles + alpha signals (less time-sensitive)
+    """
+    from datetime import datetime, timezone
+    tick = 0
+    while True:
+        # Always: live CLOB market prices + spot price
+        await asyncio.gather(
+            *[_refresh_prices_one(a) for a in _ASSET_KEYS],
+            *[_refresh_market_one(a) for a in _ASSET_KEYS],
+        )
+        _state["last_data_refresh"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+        # Every 6 ticks (30 s): alpha signals
+        if tick % 6 == 0:
+            await asyncio.gather(*[_refresh_signals_one(a) for a in _ASSET_KEYS])
+            _state["last_signal_refresh"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+        # Auto-predict: fire when within `auto_predict_offset` seconds of window close
+        if _state["auto_predict"]:
+            import time as _time
+            now_ts = int(_time.time())
+            offset = _state["auto_predict_offset"]
+            for a in _ASSET_KEYS:
+                market = _state["assets"][a]["market"]
+                if not market:
+                    print(f"[auto-predict/{a}] no market available")
+                    continue
+                res_ts = market.get("resolution_ts", 0)
+                secs_left = res_ts - now_ts
+                print(f"[auto-predict/{a}] secs_left={secs_left:.0f} offset={offset} last_window={_state['_last_auto_window'][a]} res_ts={res_ts} llm={_state['llm_enabled']} running={_state['prediction_running'].get(a)}")
+                # Trigger once per window when secs_left crosses the offset threshold
+                if 0 < secs_left <= offset and _state["_last_auto_window"][a] != res_ts:
+                    if not _state["asset_config"][a]["predict"]:
+                        print(f"[auto-predict/{a}] skipped — predict disabled for asset")
+                        continue
+                    if not _state["prediction_running"].get(a) and _state["llm_enabled"]:
+                        _state["_last_auto_window"][a] = res_ts
+                        model = _state["selected_model"]
+                        dry = _state["auto_predict_dry_run"]
+                        asyncio.create_task(_run_prediction_bg(a, dry, model))
+                        print(f"[auto-predict/{a}] TRIGGERED at {secs_left:.0f}s before close, dry={dry}, model={model}")
+                    elif _state["prediction_running"].get(a):
+                        print(f"[auto-predict/{a}] skipped — prediction already running")
+                    elif not _state["llm_enabled"]:
+                        print(f"[auto-predict/{a}] skipped — LLM disabled")
+
+        tick += 1
+        await asyncio.sleep(_state["refresh_interval"])
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = asyncio.create_task(_refresh_loop())
+    yield
+    task.cancel()
+
+
+# ──────────────────────────────────────────────
+# App
+# ──────────────────────────────────────────────
+
+app = FastAPI(title="Polymarket Multi-Asset Bot API", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ──────────────────────────────────────────────
+# Routes
+# ──────────────────────────────────────────────
+
+@app.get("/api/assets")
+async def get_assets():
+    return _ASSET_KEYS
+
+
+@app.get("/api/wallet")
+async def get_wallet():
+    try:
+        data = await anyio.to_thread.run_sync(
+            lambda: pm._cli("wallet", "show")
+        )
+        return {
+            "address": data.get("address"),
+            "proxy_address": data.get("proxy_address"),
+            "configured": data.get("configured", False),
+        }
+    except Exception:
+        return {"address": None, "proxy_address": None, "configured": False}
+
+
+@app.post("/api/config/auto_predict")
+async def set_auto_predict(enabled: bool, offset: int = 90, dry_run: bool = True):
+    _state["auto_predict"] = enabled
+    if offset > 0:
+        _state["auto_predict_offset"] = min(offset, 280)  # max 280s (full window)
+    _state["auto_predict_dry_run"] = dry_run
+    return {
+        "auto_predict": _state["auto_predict"],
+        "auto_predict_offset": _state["auto_predict_offset"],
+        "auto_predict_dry_run": _state["auto_predict_dry_run"],
+    }
+
+
+@app.get("/api/models")
+async def get_models():
+    return {
+        "available": AVAILABLE_MODELS,
+        "selected": _state["selected_model"],
+    }
+
+
+@app.post("/api/models/{model_id}")
+async def set_model(model_id: str):
+    if model_id not in AVAILABLE_MODELS:
+        return {"error": f"Unknown model: {model_id}"}
+    _state["selected_model"] = model_id
+    return {"selected": model_id}
+
+
+@app.post("/api/config/llm_enabled")
+async def set_llm_enabled(enabled: bool):
+    _state["llm_enabled"] = enabled
+    return {"llm_enabled": enabled}
+
+
+VALID_REFRESH_INTERVALS = {1, 2, 3, 5, 10, 15, 30}
+
+@app.post("/api/config/refresh_interval/{seconds}")
+async def set_refresh_interval(seconds: int):
+    if seconds not in VALID_REFRESH_INTERVALS:
+        return {"error": f"Must be one of {sorted(VALID_REFRESH_INTERVALS)}"}
+    _state["refresh_interval"] = seconds
+    return {"refresh_interval": seconds}
+
+
+@app.post("/api/config/bet_amount/{amount}")
+async def set_bet_amount(amount: float):
+    if amount <= 0 or amount > 1000:
+        return {"error": "Bet amount must be between 0 and 1000 USDC"}
+    _state["bet_amount_usdc"] = round(amount, 2)
+    return {"bet_amount_usdc": _state["bet_amount_usdc"]}
+
+
+@app.post("/api/config/min_confidence/{value}")
+async def set_min_confidence(value: float):
+    if value < 0.50 or value > 0.99:
+        return {"error": "Must be between 0.50 and 0.99"}
+    _state["min_trade_confidence"] = round(value, 2)
+    return {"min_trade_confidence": _state["min_trade_confidence"]}
+
+
+@app.post("/api/config/assets/{asset}")
+async def set_asset_config(asset: str, predict: bool = True, trade: bool = True):
+    asset = asset.upper()
+    if asset not in _ASSET_KEYS:
+        return {"error": f"Unknown asset: {asset}"}
+    _state["asset_config"][asset]["predict"] = predict
+    _state["asset_config"][asset]["trade"] = trade
+    return {"asset": asset, **_state["asset_config"][asset]}
+
+
+@app.get("/api/market/{asset}")
+async def get_market(asset: str):
+    asset = asset.upper()
+    if asset not in _ASSET_KEYS:
+        return {"error": f"Unknown asset: {asset}"}
+    market = _state["assets"][asset]["market"]
+    if not market:
+        market = await anyio.to_thread.run_sync(lambda: pm.find_market(asset))
+        if market:
+            market = await anyio.to_thread.run_sync(
+                lambda: pm.enrich_market_with_clob_prices(market)
+            )
+        _state["assets"][asset]["market"] = market
+    return market or {"error": f"No active {asset} market found"}
+
+
+@app.get("/api/price/{asset}")
+async def get_price(asset: str):
+    asset = asset.upper()
+    if asset not in _ASSET_KEYS:
+        return {"error": f"Unknown asset: {asset}"}
+    s = _state["assets"][asset]
+    return {
+        "asset": asset,
+        "price": s["price"],
+        "indicators": s["indicators"],
+        "candles": s["candles"][-20:],
+    }
+
+
+@app.get("/api/signals/{asset}")
+async def get_signals(asset: str):
+    asset = asset.upper()
+    if asset not in _ASSET_KEYS:
+        return {"error": f"Unknown asset: {asset}"}
+    s = _state["assets"][asset]
+    return {
+        "asset": asset,
+        "chainlink_discrepancy": s["chainlink_signal"],
+        "clob_imbalance": s["clob_signal"],
+        "last_refresh": _state["last_signal_refresh"],
+    }
+
+
+@app.get("/api/predictions")
+async def get_predictions(asset: str = "BTC", limit: int = 20):
+    asset = asset.upper()
+    if not os.path.exists(PREDICTIONS_FILE):
+        return []
+    predictions = []
+    with open(PREDICTIONS_FILE) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                p = json.loads(line)
+                if p.get("asset", "BTC") == asset:
+                    predictions.append(p)
+            except json.JSONDecodeError:
+                pass
+    return list(reversed(predictions))[:limit]
+
+
+@app.post("/api/predict")
+async def trigger_prediction(
+    background_tasks: BackgroundTasks,
+    asset: str = "BTC",
+    dry_run: bool = True,
+    model: str | None = None,
+):
+    asset = asset.upper()
+    if asset not in _ASSET_KEYS:
+        return {"error": f"Unknown asset: {asset}"}
+    if not _state["llm_enabled"]:
+        return {"status": "llm_disabled", "asset": asset}
+    if not _state["asset_config"][asset]["predict"]:
+        return {"status": "predict_disabled", "asset": asset}
+    if _state["prediction_running"].get(asset):
+        return {"status": "already_running", "asset": asset}
+
+    effective_model = model or _state["selected_model"]
+    background_tasks.add_task(_run_prediction_bg, asset, dry_run, effective_model)
+    return {"status": "started", "asset": asset, "dry_run": dry_run, "model": effective_model}
+
+
+async def _run_prediction_bg(asset: str, dry_run: bool, model: str):
+    _state["prediction_running"][asset] = True
+    try:
+        prediction = await run_prediction(asset, model)
+        _state["assets"][asset]["latest_prediction"] = prediction
+
+        with open(PREDICTIONS_FILE, "a") as f:
+            f.write(json.dumps(prediction) + "\n")
+
+        trade_enabled = _state["asset_config"][asset]["trade"]
+        confidence = float(prediction.get("confidence", 0))
+        min_conf = _state["min_trade_confidence"]
+        if not dry_run and trade_enabled:
+            market = _state["assets"][asset]["market"] or await anyio.to_thread.run_sync(
+                lambda: pm.find_market(asset)
+            )
+            if market and prediction.get("suggested_bet") not in (None, "NO_BET") and confidence >= min_conf:
+                direction = prediction["suggested_bet"]
+                result = await anyio.to_thread.run_sync(
+                    lambda: pm.bet_direction(market, direction, _state["bet_amount_usdc"], dry_run=False)
+                )
+                prediction["trade"] = result
+
+    except Exception as e:
+        print(f"[predict/{asset}] {e}")
+    finally:
+        _state["prediction_running"][asset] = False
+
+
+@app.get("/api/debug/auto_predict")
+async def debug_auto_predict():
+    import time as _time
+    now_ts = int(_time.time())
+    result = {
+        "auto_predict": _state["auto_predict"],
+        "auto_predict_offset": _state["auto_predict_offset"],
+        "auto_predict_dry_run": _state["auto_predict_dry_run"],
+        "llm_enabled": _state["llm_enabled"],
+        "assets": {}
+    }
+    for a in _ASSET_KEYS:
+        market = _state["assets"][a]["market"]
+        res_ts = market.get("resolution_ts", 0) if market else 0
+        secs_left = res_ts - now_ts
+        result["assets"][a] = {
+            "has_market": market is not None,
+            "resolution_ts": res_ts,
+            "secs_left": round(secs_left),
+            "will_trigger": 0 < secs_left <= _state["auto_predict_offset"],
+            "already_triggered_this_window": _state["_last_auto_window"][a] == res_ts,
+            "prediction_running": _state["prediction_running"].get(a, False),
+        }
+    return result
+
+
+@app.get("/api/status")
+async def get_status():
+    return {
+        "prediction_running": _state["prediction_running"],
+        "latest_predictions": {
+            a: _state["assets"][a]["latest_prediction"] for a in _ASSET_KEYS
+        },
+        "last_data_refresh": _state["last_data_refresh"],
+        "last_signal_refresh": _state["last_signal_refresh"],
+        "trading_enabled": ENABLE_TRADING,
+        "bet_amount_usdc": _state["bet_amount_usdc"],
+        "selected_model": _state["selected_model"],
+        "refresh_interval": _state["refresh_interval"],
+        "auto_predict": _state["auto_predict"],
+        "auto_predict_offset": _state["auto_predict_offset"],
+        "auto_predict_dry_run": _state["auto_predict_dry_run"],
+        "llm_enabled": _state["llm_enabled"],
+        "min_trade_confidence": _state["min_trade_confidence"],
+        "asset_config": _state["asset_config"],
+    }
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000, reload=False)

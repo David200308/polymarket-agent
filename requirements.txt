@@ -1,0 +1,5 @@
+claude-agent-sdk
+anthropic
+aiohttp
+python-dotenv
+requests

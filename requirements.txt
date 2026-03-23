@@ -3,3 +3,4 @@ anthropic
 aiohttp
 python-dotenv
 requests
+py-clob-client

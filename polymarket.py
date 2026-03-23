@@ -1,44 +1,50 @@
 """
-Polymarket integration via the `polymarket` CLI (Rust binary).
-All market data and trading goes through subprocess calls to the CLI.
+Polymarket integration via the `py-clob-client` Python SDK.
+All market data and trading goes through the SDK or direct REST calls.
 Supports BTC, ETH, SOL 5-minute up/down markets.
 """
 import json
-import subprocess
+import os
 import time
 from typing import Any
+
 import requests
+from py_clob_client.client import ClobClient
+from py_clob_client.clob_types import OrderArgs, OrderType, Side
+from py_clob_client.constants import POLYGON
+
 from config import ASSETS
 
-CLOB_API = "https://clob.polymarket.com"
+CLOB_HOST = "https://clob.polymarket.com"
+GAMMA_API = "https://gamma-api.polymarket.com"
+
 _CLOB_SESSION = requests.Session()
 _CLOB_SESSION.headers.update({"Accept": "application/json"})
 
+# Read-only client (no credentials needed for public data)
+_read_client = ClobClient(host=CLOB_HOST, chain_id=POLYGON)
 
-# ──────────────────────────────────────────────────────────
-# CLI runner
-# ──────────────────────────────────────────────────────────
 
-def _cli(*args: str, private_key: str | None = None) -> Any:
-    """
-    Run: polymarket -o json <args>
-    Returns parsed JSON or raises RuntimeError on failure.
-    """
-    cmd = ["polymarket", "-o", "json"]
-    if private_key:
-        cmd += ["--private-key", private_key]
-    cmd += list(args)
+def _get_trading_client(private_key: str | None = None) -> ClobClient:
+    """Return an authenticated ClobClient for trading operations."""
+    pk = private_key or os.getenv("PRIVATE_KEY")
+    if not pk:
+        raise RuntimeError(
+            "PRIVATE_KEY env var not set — cannot place orders"
+        )
+    client = ClobClient(host=CLOB_HOST, chain_id=POLYGON, key=pk)
+    try:
+        creds = client.derive_api_key()
+        return ClobClient(host=CLOB_HOST, chain_id=POLYGON, key=pk, creds=creds)
+    except Exception:
+        return client
 
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
 
-    if result.returncode != 0:
-        err = result.stderr.strip() or result.stdout.strip()
-        raise RuntimeError(f"`polymarket {' '.join(args)}` failed: {err}")
-
-    output = result.stdout.strip()
-    if not output:
-        return None
-    return json.loads(output)
+def _token_id_decimal(token_id: str) -> str:
+    """Convert hex token ID (0x…) to decimal string if needed."""
+    if str(token_id).startswith("0x"):
+        return str(int(token_id, 16))
+    return str(token_id)
 
 
 # ──────────────────────────────────────────────────────────
@@ -62,12 +68,29 @@ def build_market_slug(asset: str = "BTC", ts: int | None = None) -> str:
 
 
 # ──────────────────────────────────────────────────────────
-# Market discovery
+# Market discovery (Gamma API — event/market metadata)
 # ──────────────────────────────────────────────────────────
+
+def _gamma_get_event(slug: str) -> dict | None:
+    """Fetch event data from the Gamma API by slug."""
+    try:
+        resp = _CLOB_SESSION.get(
+            f"{GAMMA_API}/events", params={"slug": slug}, timeout=10
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, list) and data:
+            return data[0]
+        if isinstance(data, dict) and data:
+            return data
+        return None
+    except Exception:
+        return None
+
 
 def find_market(asset: str = "BTC", ts: int | None = None) -> dict | None:
     """
-    Find the active 5m Up/Down market for the given asset (BTC/ETH/SOL) via CLI.
+    Find the active 5m Up/Down market for the given asset (BTC/ETH/SOL).
     Tries next window, current, and one ahead.
     Returns a parsed market dict or None.
     """
@@ -81,17 +104,13 @@ def find_market(asset: str = "BTC", ts: int | None = None) -> dict | None:
         candidates = [ts] + candidates
 
     # Skip markets whose resolution time (slug_ts + 300) is already in the past.
-    # Slug timestamp is the START of the 5-min window; resolution is 300s later.
     candidates = [c for c in candidates if c + 300 > now]
 
     for candidate_ts in candidates:
         slug = build_market_slug(asset, candidate_ts)
-        try:
-            data = _cli("events", "get", slug)
-            if data and data.get("active"):
-                return _parse_event(data, slug, candidate_ts)
-        except RuntimeError:
-            continue
+        data = _gamma_get_event(slug)
+        if data and data.get("active"):
+            return _parse_event(data, slug, candidate_ts)
 
     return None
 
@@ -102,14 +121,13 @@ def find_btc5m_market(ts: int | None = None) -> dict | None:
 
 
 def _parse_event(event: dict, slug: str, ts: int | None) -> dict:
-    """Extract useful fields from a CLI event JSON response."""
+    """Extract useful fields from a Gamma API event response."""
     markets = event.get("markets", [])
     if not markets:
         return {"slug": slug, "resolution_ts": ts, "active": False}
 
     market = markets[0]
 
-    # outcomes and prices are JSON arrays (already parsed by the CLI)
     outcomes = market.get("outcomes", [])
     prices = market.get("outcomePrices", [])
     if isinstance(outcomes, str):
@@ -121,12 +139,10 @@ def _parse_event(event: dict, slug: str, ts: int | None) -> dict:
     up_price = price_map.get("up") or price_map.get("higher")
     down_price = price_map.get("down") or price_map.get("lower")
 
-    # clobTokenIds — hex token IDs used for CLOB operations
     clob_ids = market.get("clobTokenIds", [])
     if isinstance(clob_ids, str):
         clob_ids = json.loads(clob_ids)
 
-    # Match token IDs to UP/DOWN by outcome label order (don't assume index 0 = UP)
     up_token_id = None
     down_token_id = None
     for i, label in enumerate(outcomes):
@@ -137,7 +153,6 @@ def _parse_event(event: dict, slug: str, ts: int | None) -> dict:
             up_token_id = clob_ids[i]
         elif l in ("down", "lower"):
             down_token_id = clob_ids[i]
-    # Fallback if labels didn't match
     if up_token_id is None and len(clob_ids) > 0:
         up_token_id = clob_ids[0]
     if down_token_id is None and len(clob_ids) > 1:
@@ -145,7 +160,7 @@ def _parse_event(event: dict, slug: str, ts: int | None) -> dict:
 
     return {
         "slug": slug,
-        "resolution_ts": ts + 300 if ts is not None else None,  # slug_ts = window start; resolution = start + 300
+        "resolution_ts": ts + 300 if ts is not None else None,
         "event_id": event.get("id"),
         "market_id": market.get("id"),
         "title": event.get("title", slug),
@@ -173,10 +188,7 @@ def _parse_event(event: dict, slug: str, ts: int | None) -> dict:
 def enrich_market_with_clob_prices(market_info: dict) -> dict:
     """
     Overwrite up_yes_price / down_yes_price with live CLOB mid prices
-    fetched directly from the Polymarket CLOB REST API.
-
-    Uses /midpoint for the mid price and /price?side=buy/sell for bid/ask.
-    This is real-time and authoritative — no CLI interpretation issues.
+    fetched via the SDK.
     """
     up_token = market_info.get("up_token_id")
     down_token = market_info.get("down_token_id")
@@ -187,20 +199,14 @@ def enrich_market_with_clob_prices(market_info: dict) -> dict:
         if not token_id:
             continue
         try:
-            # CLOB REST API expects decimal token IDs; CLI returns hex with 0x prefix
-            tid = str(int(token_id, 16)) if str(token_id).startswith("0x") else str(token_id)
-            mid_resp = _CLOB_SESSION.get(
-                f"{CLOB_API}/midpoint", params={"token_id": tid}, timeout=5
-            )
-            bid_resp = _CLOB_SESSION.get(
-                f"{CLOB_API}/price", params={"token_id": tid, "side": "buy"}, timeout=5
-            )
-            ask_resp = _CLOB_SESSION.get(
-                f"{CLOB_API}/price", params={"token_id": tid, "side": "sell"}, timeout=5
-            )
-            mid = float(mid_resp.json()["mid"])
-            bid_f = float(bid_resp.json()["price"])
-            ask_f = float(ask_resp.json()["price"])
+            tid = _token_id_decimal(token_id)
+            mid_data = _read_client.get_midpoint(tid)
+            bid_data = _read_client.get_price(tid, Side.BUY)
+            ask_data = _read_client.get_price(tid, Side.SELL)
+
+            mid = float(mid_data["mid"])
+            bid_f = float(bid_data["price"])
+            ask_f = float(ask_data["price"])
 
             updated[f"{side_key}_yes_price"] = round(mid, 4)
             updated[f"{side_key}_best_bid"] = bid_f
@@ -221,28 +227,37 @@ def enrich_market_with_clob_prices(market_info: dict) -> dict:
 
 def get_clob_price(token_id: str, side: str = "buy") -> float | None:
     """
-    Get the current buy or sell price for a token via CLI.
+    Get the current buy or sell price for a token via the SDK.
     side: "buy" or "sell"
     """
     try:
-        data = _cli("clob", "price", "--side", side, token_id)
+        tid = _token_id_decimal(token_id)
+        sdk_side = Side.BUY if side.lower() == "buy" else Side.SELL
+        data = _read_client.get_price(tid, sdk_side)
         return float(data["price"]) if data and "price" in data else None
     except Exception:
         return None
 
 
 def get_orderbook(token_id: str) -> dict | None:
-    """Fetch the CLOB order book for a token via CLI."""
+    """Fetch the CLOB order book for a token via the SDK."""
     try:
-        return _cli("clob", "book", token_id)
+        tid = _token_id_decimal(token_id)
+        ob = _read_client.get_order_book(tid)
+        # Convert OrderBookSummary to the dict format expected by signals.py
+        return {
+            "bids": [{"price": lvl.price, "size": lvl.size} for lvl in (ob.bids or [])],
+            "asks": [{"price": lvl.price, "size": lvl.size} for lvl in (ob.asks or [])],
+        }
     except Exception:
         return None
 
 
 def get_clob_spread(token_id: str) -> dict | None:
-    """Get bid-ask spread for a token via CLI."""
+    """Get bid-ask spread for a token via the SDK."""
     try:
-        return _cli("clob", "spread", token_id)
+        tid = _token_id_decimal(token_id)
+        return _read_client.get_spread(tid)
     except Exception:
         return None
 
@@ -261,7 +276,7 @@ def place_order(
     private_key: str | None = None,
 ) -> dict:
     """
-    Place a limit order via: polymarket clob create-order
+    Place a limit order via the py-clob-client SDK.
     Always dry-run unless dry_run=False is explicitly passed.
     """
     result = {
@@ -276,24 +291,29 @@ def place_order(
     if dry_run:
         result["status"] = "DRY_RUN"
         result["message"] = (
-            f"Would run: polymarket clob create-order "
-            f"--token {token_id} --side {side} --price {price} --size {size} --order-type {order_type}"
+            f"Would call: ClobClient.post_order("
+            f"token_id={token_id}, side={side}, price={price}, size={size}, type={order_type})"
         )
         return result
 
     try:
-        data = _cli(
-            "clob", "create-order",
-            "--token", token_id,
-            "--side", side,
-            "--price", str(price),
-            "--size", str(size),
-            "--order-type", order_type,
-            private_key=private_key,
+        client = _get_trading_client(private_key)
+        sdk_side = Side.BUY if side.lower() == "buy" else Side.SELL
+        sdk_order_type = OrderType.GTC if order_type.upper() == "GTC" else OrderType.FOK
+        tid = _token_id_decimal(token_id)
+
+        order_args = OrderArgs(
+            token_id=tid,
+            price=price,
+            size=size,
+            side=sdk_side,
         )
+        signed_order = client.create_order(order_args)
+        response = client.post_order(signed_order, sdk_order_type)
+
         result["status"] = "SUBMITTED"
-        result["order"] = data
-    except RuntimeError as e:
+        result["order"] = response
+    except Exception as e:
         result["status"] = f"ERROR: {e}"
 
     return result

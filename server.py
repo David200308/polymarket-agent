@@ -65,6 +65,25 @@ for a in _ASSET_KEYS:
     _state["asset_config"][a] = {"predict": True, "trade": True}
 
 PREDICTIONS_FILE = "predictions.jsonl"
+OUTCOMES_FILE = "outcomes.json"
+
+# In-memory outcomes: key = "{asset}_{resolution_ts}", value = outcome dict
+_outcomes: dict = {}
+
+def _load_outcomes():
+    if os.path.exists(OUTCOMES_FILE):
+        try:
+            with open(OUTCOMES_FILE) as f:
+                _outcomes.update(json.load(f))
+        except Exception:
+            pass
+
+_load_outcomes()
+
+
+def _save_outcomes():
+    with open(OUTCOMES_FILE, "w") as f:
+        json.dump(_outcomes, f)
 
 
 # ──────────────────────────────────────────────
@@ -138,6 +157,75 @@ async def _refresh_signals_one(asset: str):
             print(f"[signals/clob/{asset}] {e}")
 
 
+async def _resolve_pending_outcomes():
+    """After a prediction window closes, fetch exit price and mark WIN/LOSS."""
+    import time as _time
+    now_ts = int(_time.time())
+
+    if not os.path.exists(PREDICTIONS_FILE):
+        return
+
+    changed = False
+    predictions = []
+    with open(PREDICTIONS_FILE) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                predictions.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+
+    for p in predictions:
+        res_ts = p.get("resolution_ts", 0)
+        asset = p.get("asset", "BTC")
+        key = f"{asset}_{res_ts}"
+
+        # Already resolved
+        if key in _outcomes:
+            continue
+        # Window not closed yet (give 10s buffer after resolution)
+        if now_ts < res_ts + 10:
+            continue
+
+        entry_price = p.get("entry_price")
+        if not entry_price:
+            continue
+
+        # Fetch current price as exit price
+        try:
+            exit_price = _state["assets"][asset]["price"] or await price_data.get_current_price(asset)
+        except Exception:
+            continue
+
+        if not exit_price:
+            continue
+
+        actual = "UP" if exit_price > entry_price else "DOWN"
+        direction = p.get("direction")
+        suggested_bet = p.get("suggested_bet", "NO_BET")
+
+        if suggested_bet == "NO_BET":
+            outcome = "NO_BET"
+        elif actual == direction:
+            outcome = "WIN"
+        else:
+            outcome = "LOSS"
+
+        _outcomes[key] = {
+            "outcome": outcome,
+            "actual_direction": actual,
+            "entry_price": entry_price,
+            "exit_price": exit_price,
+        }
+        changed = True
+        print(f"[outcome/{asset}] res_ts={res_ts} entry={entry_price:.4f} exit={exit_price:.4f} actual={actual} predicted={direction} → {outcome}")
+
+    if changed:
+        _save_outcomes()
+
+
 async def _refresh_loop():
     """
     Tight refresh loop:
@@ -158,6 +246,9 @@ async def _refresh_loop():
         if tick % 6 == 0:
             await asyncio.gather(*[_refresh_signals_one(a) for a in _ASSET_KEYS])
             _state["last_signal_refresh"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+        # Outcome resolution: check PENDING predictions whose window has closed
+        await _resolve_pending_outcomes()
 
         # Auto-predict: fire when within `auto_predict_offset` seconds of window close
         if _state["auto_predict"]:
@@ -365,6 +456,15 @@ async def get_predictions(asset: str = "BTC", limit: int = 20):
             try:
                 p = json.loads(line)
                 if p.get("asset", "BTC") == asset:
+                    # Merge outcome data if available
+                    key = f"{asset}_{p.get('resolution_ts', 0)}"
+                    outcome_data = _outcomes.get(key)
+                    if outcome_data:
+                        p["outcome"] = outcome_data["outcome"]
+                        p["actual_direction"] = outcome_data.get("actual_direction")
+                        p["exit_price"] = outcome_data.get("exit_price")
+                    else:
+                        p.setdefault("outcome", "PENDING")
                     predictions.append(p)
             except json.JSONDecodeError:
                 pass
@@ -396,7 +496,12 @@ async def trigger_prediction(
 async def _run_prediction_bg(asset: str, dry_run: bool, model: str):
     _state["prediction_running"][asset] = True
     try:
+        # Capture entry price before prediction runs
+        entry_price = _state["assets"][asset]["price"]
+
         prediction = await run_prediction(asset, model)
+        prediction["entry_price"] = entry_price
+        prediction["outcome"] = "PENDING"
         _state["assets"][asset]["latest_prediction"] = prediction
 
         with open(PREDICTIONS_FILE, "a") as f:

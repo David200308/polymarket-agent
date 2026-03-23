@@ -59,6 +59,9 @@ type Prediction = {
   signals_used?: string[];
   timestamp: string;
   resolution_ts: number;
+  outcome?: "WIN" | "LOSS" | "NO_BET" | "PENDING";
+  actual_direction?: "UP" | "DOWN";
+  exit_price?: number;
   trade?: { status: string; price?: number; size?: number };
 };
 
@@ -398,18 +401,31 @@ function HistoryPanel({ predictions, asset }: { predictions: Prediction[]; asset
                 <th className="text-left pb-1.5">Dir</th>
                 <th className="text-left pb-1.5">Conf</th>
                 <th className="text-left pb-1.5">Bet</th>
+                <th className="text-left pb-1.5">Result</th>
                 <th className="text-left pb-1.5">Model</th>
               </tr>
             </thead>
             <tbody>
               {predictions.slice(0, 20).map((p, i) => {
                 const isUp = p.direction === "UP";
+                const outcome = p.outcome;
+                const outcomeColor =
+                  outcome === "WIN" ? "text-green-400" :
+                  outcome === "LOSS" ? "text-red-400" :
+                  outcome === "NO_BET" ? "text-zinc-500" :
+                  "text-yellow-500"; // PENDING
+                const outcomeLabel =
+                  outcome === "WIN" ? "WIN ✓" :
+                  outcome === "LOSS" ? "LOSS ✗" :
+                  outcome === "NO_BET" ? "—" :
+                  "…";
                 return (
                   <tr key={i} className="border-b border-zinc-800/40 hover:bg-zinc-800/30">
                     <td className="py-1 text-zinc-500">{p.timestamp?.slice(11, 19) ?? "?"}</td>
                     <td className={`py-1 font-bold ${isUp ? "text-green-400" : "text-red-400"}`}>{isUp ? "▲ UP" : "▼ DN"}</td>
                     <td className="py-1 text-zinc-300">{(p.confidence * 100).toFixed(0)}%</td>
                     <td className={`py-1 ${p.suggested_bet === "NO_BET" ? "text-zinc-500" : isUp ? "text-green-400" : "text-red-400"}`}>{p.suggested_bet}</td>
+                    <td className={`py-1 font-semibold ${outcomeColor}`} title={p.actual_direction ? `Actual: ${p.actual_direction}` : undefined}>{outcomeLabel}</td>
                     <td className="py-1 text-zinc-600 truncate max-w-20">{p.model?.replace("claude-", "") ?? "—"}</td>
                   </tr>
                 );

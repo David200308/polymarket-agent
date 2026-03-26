@@ -10,7 +10,7 @@ from typing import Any
 
 import requests
 from py_clob_client.client import ClobClient
-from py_clob_client.clob_types import OrderArgs, OrderType, Side
+from py_clob_client.clob_types import OrderArgs, OrderType
 from py_clob_client.constants import POLYGON
 
 from config import ASSETS
@@ -201,8 +201,8 @@ def enrich_market_with_clob_prices(market_info: dict) -> dict:
         try:
             tid = _token_id_decimal(token_id)
             mid_data = _read_client.get_midpoint(tid)
-            bid_data = _read_client.get_price(tid, Side.BUY)
-            ask_data = _read_client.get_price(tid, Side.SELL)
+            bid_data = _read_client.get_price(tid, "BUY")
+            ask_data = _read_client.get_price(tid, "SELL")
 
             mid = float(mid_data["mid"])
             bid_f = float(bid_data["price"])
@@ -232,7 +232,7 @@ def get_clob_price(token_id: str, side: str = "buy") -> float | None:
     """
     try:
         tid = _token_id_decimal(token_id)
-        sdk_side = Side.BUY if side.lower() == "buy" else Side.SELL
+        sdk_side = "BUY" if side.lower() == "buy" else "SELL"
         data = _read_client.get_price(tid, sdk_side)
         return float(data["price"]) if data and "price" in data else None
     except Exception:
@@ -298,7 +298,7 @@ def place_order(
 
     try:
         client = _get_trading_client(private_key)
-        sdk_side = Side.BUY if side.lower() == "buy" else Side.SELL
+        sdk_side = "BUY" if side.lower() == "buy" else "SELL"
         sdk_order_type = OrderType.GTC if order_type.upper() == "GTC" else OrderType.FOK
         tid = _token_id_decimal(token_id)
 

@@ -357,15 +357,42 @@ async def get_setup():
         "fix": "onchainos wallet login <your-email>",
     })
 
-    # ── 3. Anthropic API key ────────────────────────────────
+    # ── 3. Claude authentication (API key OR Claude Code CLI) ──
     from config import ANTHROPIC_API_KEY as _AKEY
     akey_ok = bool(_AKEY and _AKEY != "your_anthropic_api_key_here")
+
+    # Claude Code SDK path — check if `claude` binary is present and reachable
+    claude_cli_path = _shutil.which("claude")
+    claude_cli_ok = False
+    claude_cli_detail = ""
+    if claude_cli_path:
+        try:
+            r = await anyio.to_thread.run_sync(
+                lambda: __import__("subprocess").run(
+                    [claude_cli_path, "--version"],
+                    capture_output=True, text=True, timeout=5,
+                )
+            )
+            claude_cli_ok = r.returncode == 0
+            claude_cli_detail = r.stdout.strip().splitlines()[0] if r.stdout.strip() else "claude CLI found"
+        except Exception:
+            pass
+
+    auth_ok = akey_ok or claude_cli_ok
+    if claude_cli_ok:
+        auth_detail = f"Claude Code CLI  ·  {claude_cli_detail}"
+    elif akey_ok:
+        auth_detail = "Anthropic API key  ·  sk-ant-…" + _AKEY[-4:]
+    else:
+        auth_detail = "Neither ANTHROPIC_API_KEY (.env) nor claude CLI found"
+
     steps.append({
-        "id": "anthropic_key",
-        "label": "Anthropic API key set",
-        "ok": akey_ok,
-        "detail": ("Set in .env  ·  sk-ant-…" + _AKEY[-4:]) if akey_ok else "Missing — add ANTHROPIC_API_KEY to .env",
-        "fix": 'echo "ANTHROPIC_API_KEY=sk-ant-..." >> .env',
+        "id": "claude_auth",
+        "label": "Claude authentication",
+        "ok": auth_ok,
+        "detail": auth_detail,
+        "mode": "claude_code" if claude_cli_ok else ("api_key" if akey_ok else "none"),
+        "fix": "Option A (Claude Code): install Claude Code CLI and log in — claude login\nOption B (API key): add ANTHROPIC_API_KEY=sk-ant-... to .env",
     })
 
     # ── 4. USDC balance on Polygon ──────────────────────────

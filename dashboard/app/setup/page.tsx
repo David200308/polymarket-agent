@@ -12,6 +12,7 @@ type SetupStep = {
   detail: string;
   fix: string;
   info?: boolean;
+  mode?: string;
 };
 
 type SetupData = {
@@ -82,10 +83,30 @@ function StepCard({
       {/* Fix instructions */}
       {expanded && !step.ok && !isInfo && (
         <div className="px-4 pb-4 border-t border-zinc-800 pt-3">
-          <div className="text-xs text-zinc-500 mb-2">How to fix:</div>
-          <code className="block bg-zinc-800 text-yellow-300 text-xs rounded px-3 py-2 font-mono break-all">
-            {step.fix}
-          </code>
+          {step.id === "claude_auth" ? (
+            <div className="space-y-3">
+              <div>
+                <div className="text-xs text-zinc-400 mb-1.5 font-semibold">Option A — Claude Code CLI <span className="text-zinc-600 font-normal">(recommended, no API key needed)</span></div>
+                <code className="block bg-zinc-800 text-yellow-300 text-xs rounded px-3 py-2 font-mono">
+                  claude login
+                </code>
+              </div>
+              <div className="text-xs text-zinc-600 text-center">— or —</div>
+              <div>
+                <div className="text-xs text-zinc-400 mb-1.5 font-semibold">Option B — Anthropic API key</div>
+                <code className="block bg-zinc-800 text-yellow-300 text-xs rounded px-3 py-2 font-mono break-all">
+                  echo &quot;ANTHROPIC_API_KEY=sk-ant-...&quot; &gt;&gt; .env
+                </code>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="text-xs text-zinc-500 mb-2">How to fix:</div>
+              <code className="block bg-zinc-800 text-yellow-300 text-xs rounded px-3 py-2 font-mono break-all">
+                {step.fix}
+              </code>
+            </>
+          )}
         </div>
       )}
     </div>
@@ -278,19 +299,23 @@ export default function SetupPage() {
         <div className="text-xs text-zinc-500 uppercase tracking-widest mb-3">Quick start</div>
         <div className="space-y-2 text-xs font-mono">
           {[
-            ["# 1. Install onchainos CLI", null],
+            ["# 1. Claude auth — pick ONE:", null],
+            ["claude login                          # Option A: Claude Code (no API key)", "text-yellow-300"],
+            ["echo 'ANTHROPIC_API_KEY=sk-ant-...' >> .env   # Option B: API key", "text-zinc-500"],
+            ["", null],
+            ["# 2. Install onchainos CLI (OKX agentic wallet)", null],
             ["curl -sSL https://raw.githubusercontent.com/okx/onchainos-skills/main/install.sh | bash", "text-yellow-300"],
             ["", null],
-            ["# 2. Log in to your OKX agentic wallet", null],
+            ["# 3. Log in to your OKX agentic wallet", null],
             ["onchainos wallet login your@email.com", "text-yellow-300"],
             ["", null],
-            ["# 3. Copy and fill in .env", null],
+            ["# 4. Copy and fill in .env (trading config)", null],
             ["cp .env.example .env  &&  nano .env", "text-yellow-300"],
             ["", null],
-            ["# 4. Start the backend", null],
+            ["# 5. Start the backend", null],
             ["python server.py", "text-yellow-300"],
             ["", null],
-            ["# 5. Start the dashboard", null],
+            ["# 6. Start the dashboard", null],
             ["cd dashboard && pnpm dev", "text-yellow-300"],
           ].map(([line, color], i) =>
             line === "" ? (

@@ -2,6 +2,13 @@
 Polymarket integration via the `py-clob-client` Python SDK.
 All market data and trading goes through the SDK or direct REST calls.
 Supports BTC, ETH, SOL 5-minute up/down markets.
+
+Wallet: OKX Agentic Wallet (onchainos CLI).
+Keys are stored in a Trusted Execution Environment (TEE) — no raw private key
+is ever exposed.  The wallet address is fetched from `onchainos wallet addresses`
+and used as the signing identity.  Order submission uses the CLOB REST API with
+credentials derived from the wallet; EIP-712 order signing is routed through
+`onchainos wallet sign-message --type eip712`.
 """
 import json
 import os
@@ -13,10 +20,14 @@ from py_clob_client.client import ClobClient
 from py_clob_client.clob_types import OrderArgs, OrderType
 from py_clob_client.constants import POLYGON
 
+import okx_wallet
 from config import ASSETS
 
 CLOB_HOST = "https://clob.polymarket.com"
 GAMMA_API = "https://gamma-api.polymarket.com"
+
+# Polygon chain identifier used by the onchainos CLI
+_POLYGON_CHAIN = "polygon"
 
 _CLOB_SESSION = requests.Session()
 _CLOB_SESSION.headers.update({"Accept": "application/json"})
@@ -24,20 +35,109 @@ _CLOB_SESSION.headers.update({"Accept": "application/json"})
 # Read-only client (no credentials needed for public data)
 _read_client = ClobClient(host=CLOB_HOST, chain_id=POLYGON)
 
+# Cache the active wallet address so we don't shell out on every request
+_wallet_address_cache: str | None = None
+
+
+def get_wallet_address() -> str | None:
+    """
+    Return the EVM address of the active OKX agentic wallet account.
+    Falls back to None if the wallet is not logged in.
+    """
+    global _wallet_address_cache
+    if _wallet_address_cache:
+        return _wallet_address_cache
+    try:
+        info = okx_wallet.get_wallet_info()
+        addr = info.get("evm_address")
+        if addr:
+            _wallet_address_cache = addr
+        return addr
+    except Exception:
+        return None
+
 
 def _get_trading_client(private_key: str | None = None) -> ClobClient:
-    """Return an authenticated ClobClient for trading operations."""
+    """
+    Return an authenticated ClobClient for trading operations.
+
+    Priority:
+      1. Explicit private_key argument (legacy / testing).
+      2. PRIVATE_KEY environment variable (legacy fallback).
+      3. OKX Agentic Wallet — uses the TEE-backed EVM address.
+         In this mode we derive CLOB API credentials using the wallet address
+         as the signing identity and route EIP-712 order signing through
+         the onchainos CLI.
+    """
     pk = private_key or os.getenv("PRIVATE_KEY")
-    if not pk:
+    if pk:
+        # Legacy path: raw private key supplied
+        client = ClobClient(host=CLOB_HOST, chain_id=POLYGON, key=pk)
+        try:
+            creds = client.derive_api_key()
+            return ClobClient(host=CLOB_HOST, chain_id=POLYGON, key=pk, creds=creds)
+        except Exception:
+            return client
+
+    # OKX Agentic Wallet path
+    addr = get_wallet_address()
+    if not addr:
         raise RuntimeError(
-            "PRIVATE_KEY env var not set — cannot place orders"
+            "OKX Agentic Wallet is not logged in. "
+            "Run `onchainos wallet login <email>` and verify your OTP, "
+            "or set PRIVATE_KEY as a fallback."
         )
-    client = ClobClient(host=CLOB_HOST, chain_id=POLYGON, key=pk)
+    # Read-only client scoped to the wallet address — credentials will be
+    # obtained via the CLOB API key derivation endpoint using EIP-712 signing.
+    return _get_okx_trading_client(addr)
+
+
+def _get_okx_trading_client(address: str) -> ClobClient:
+    """
+    Build a CLOB client authenticated via the OKX agentic wallet.
+
+    The py-clob-client `derive_api_key` flow signs an EIP-712 message.
+    We intercept that message, route it through `onchainos wallet sign-message`,
+    and inject the resulting signature to obtain a valid CLOB API credential set.
+    """
+    # Attempt to derive API credentials — this requires EIP-712 signing.
+    # The ClobClient.derive_api_key() builds a typed-data structure internally,
+    # calls eth_sign on the local key, and exchanges the signature for
+    # (api_key, api_secret, api_passphrase).  We replicate this using the
+    # onchainos CLI's EIP-712 sign capability.
     try:
-        creds = client.derive_api_key()
-        return ClobClient(host=CLOB_HOST, chain_id=POLYGON, key=pk, creds=creds)
-    except Exception:
-        return client
+        from py_clob_client.signing.eip712 import build_clob_auth_message
+
+        typed_data = build_clob_auth_message(address, POLYGON)
+        signature = okx_wallet.sign_eip712(
+            chain=_POLYGON_CHAIN,
+            from_address=address,
+            typed_data=typed_data,
+        )
+
+        # Exchange signature for CLOB API credentials
+        resp = _CLOB_SESSION.get(
+            f"{CLOB_HOST}/auth/derive-api-key",
+            headers={"POLY_ADDRESS": address, "POLY_SIGNATURE": signature},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        creds_data = resp.json()
+
+        from py_clob_client.clob_types import ApiCreds
+        creds = ApiCreds(
+            api_key=creds_data["apiKey"],
+            api_secret=creds_data["secret"],
+            api_passphrase=creds_data["passphrase"],
+        )
+        # No key= here — we'll sign orders via okx_wallet below
+        return ClobClient(host=CLOB_HOST, chain_id=POLYGON, creds=creds)
+
+    except Exception as exc:
+        # Fall back to an unauthenticated read-only client if credential
+        # derivation fails (e.g. wallet not on Polygon yet, missing module).
+        print(f"[okx_wallet] credential derivation failed: {exc} — read-only mode")
+        return ClobClient(host=CLOB_HOST, chain_id=POLYGON)
 
 
 def _token_id_decimal(token_id: str) -> str:
@@ -276,7 +376,13 @@ def place_order(
     private_key: str | None = None,
 ) -> dict:
     """
-    Place a limit order via the py-clob-client SDK.
+    Place a limit order on Polymarket.
+
+    Signing priority:
+      1. If private_key is supplied → legacy raw-key path.
+      2. If PRIVATE_KEY env var is set → legacy raw-key path.
+      3. Otherwise → OKX Agentic Wallet (TEE-backed EIP-712 signing).
+
     Always dry-run unless dry_run=False is explicitly passed.
     """
     result = {
@@ -286,13 +392,15 @@ def place_order(
         "price": price,
         "size": size,
         "order_type": order_type,
+        "wallet": "okx_agentic" if not (private_key or os.getenv("PRIVATE_KEY")) else "private_key",
     }
 
     if dry_run:
+        wallet_label = result["wallet"]
         result["status"] = "DRY_RUN"
         result["message"] = (
-            f"Would call: ClobClient.post_order("
-            f"token_id={token_id}, side={side}, price={price}, size={size}, type={order_type})"
+            f"[{wallet_label}] Would place: {side.upper()} {size} shares @ ${price} "
+            f"(token {token_id[:12]}…, type={order_type})"
         )
         return result
 

@@ -23,6 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import price_data
 import polymarket as pm
 import signals as sig_mod
+import okx_wallet
 from agent import AVAILABLE_MODELS, DEFAULT_MODEL, run_prediction
 from config import ENABLE_TRADING, BET_AMOUNT_USDC, ASSETS
 
@@ -307,6 +308,127 @@ app.add_middleware(
 # Routes
 # ──────────────────────────────────────────────
 
+@app.get("/api/setup")
+async def get_setup():
+    """
+    Return the status of every setup prerequisite so the UI can show
+    an onboarding checklist.
+    """
+    import shutil as _shutil
+
+    steps: list[dict] = []
+
+    # ── 1. onchainos CLI installed ──────────────────────────
+    cli_path = _shutil.which("onchainos")
+    if not cli_path:
+        import os as _os
+        candidate = _os.path.expanduser("~/.local/bin/onchainos")
+        cli_path = candidate if _os.path.isfile(candidate) else None
+
+    steps.append({
+        "id": "onchainos_cli",
+        "label": "onchainos CLI installed",
+        "ok": bool(cli_path),
+        "detail": cli_path or "Not found — install from github.com/okx/onchainos-skills",
+        "fix": "curl -sSL https://raw.githubusercontent.com/okx/onchainos-skills/main/install.sh | bash",
+    })
+
+    # ── 2. Wallet logged in ─────────────────────────────────
+    wallet_ok = False
+    wallet_detail = "Not logged in"
+    wallet_address = None
+    if cli_path:
+        try:
+            info = await anyio.to_thread.run_sync(okx_wallet.get_wallet_info)
+            wallet_ok = bool(info.get("logged_in"))
+            if wallet_ok:
+                wallet_address = info.get("evm_address") or info.get("address")
+                wallet_detail = f"{info.get('account_name') or 'Logged in'}  ·  {wallet_address or ''}"
+            else:
+                wallet_detail = "Not logged in — run: onchainos wallet login <email>"
+        except Exception as e:
+            wallet_detail = str(e)
+
+    steps.append({
+        "id": "wallet_login",
+        "label": "OKX Agentic Wallet logged in",
+        "ok": wallet_ok,
+        "detail": wallet_detail,
+        "fix": "onchainos wallet login <your-email>",
+    })
+
+    # ── 3. Anthropic API key ────────────────────────────────
+    from config import ANTHROPIC_API_KEY as _AKEY
+    akey_ok = bool(_AKEY and _AKEY != "your_anthropic_api_key_here")
+    steps.append({
+        "id": "anthropic_key",
+        "label": "Anthropic API key set",
+        "ok": akey_ok,
+        "detail": ("Set in .env  ·  sk-ant-…" + _AKEY[-4:]) if akey_ok else "Missing — add ANTHROPIC_API_KEY to .env",
+        "fix": 'echo "ANTHROPIC_API_KEY=sk-ant-..." >> .env',
+    })
+
+    # ── 4. USDC balance on Polygon ──────────────────────────
+    usdc_balance: float | None = None
+    usdc_ok = False
+    usdc_detail = "Wallet not connected"
+    if wallet_ok:
+        try:
+            usdc_balance = await anyio.to_thread.run_sync(okx_wallet.get_polygon_usdc_balance)
+            usdc_ok = usdc_balance is not None and usdc_balance > 0
+            usdc_detail = f"${usdc_balance:.2f} USDC on Polygon" if usdc_balance is not None else "Could not fetch balance"
+        except Exception as e:
+            usdc_detail = str(e)
+
+    steps.append({
+        "id": "usdc_balance",
+        "label": "USDC balance on Polygon",
+        "ok": usdc_ok,
+        "detail": usdc_detail,
+        "fix": "Bridge USDC to Polygon via app.polygon.technology or OKX",
+    })
+
+    # ── 5. Polymarket CLOB reachable ───────────────────────
+    clob_ok = False
+    clob_detail = "Unreachable"
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=5) as client:
+            resp = await client.get("https://clob.polymarket.com/")
+            clob_ok = resp.status_code < 500
+            clob_detail = f"HTTP {resp.status_code}" if clob_ok else f"Error {resp.status_code}"
+    except Exception as e:
+        clob_detail = f"Connection failed: {e}"
+
+    steps.append({
+        "id": "clob_reachable",
+        "label": "Polymarket CLOB reachable",
+        "ok": clob_ok,
+        "detail": clob_detail,
+        "fix": "Check internet connection or VPN — Polymarket may be geo-blocked",
+    })
+
+    # ── 6. Trading mode ─────────────────────────────────────
+    from config import ENABLE_TRADING as _ET
+    steps.append({
+        "id": "trading_mode",
+        "label": "Trading mode",
+        "ok": True,   # always informational
+        "detail": f"{'LIVE — real bets will be placed' if _ET else 'DRY RUN — no real bets'}  ·  ${_state['bet_amount_usdc']}/bet",
+        "fix": 'Set ENABLE_TRADING=true in .env and restart server',
+        "info": True,   # just informational, not a blocker
+    })
+
+    all_critical = all(s["ok"] for s in steps if not s.get("info"))
+
+    return {
+        "ready": all_critical,
+        "steps": steps,
+        "wallet_address": wallet_address,
+        "usdc_balance": usdc_balance,
+    }
+
+
 @app.get("/api/assets")
 async def get_assets():
     return _ASSET_KEYS
@@ -314,17 +436,27 @@ async def get_assets():
 
 @app.get("/api/wallet")
 async def get_wallet():
-    try:
-        data = await anyio.to_thread.run_sync(
-            lambda: pm._cli("wallet", "show")
-        )
-        return {
-            "address": data.get("address"),
-            "proxy_address": data.get("proxy_address"),
-            "configured": data.get("configured", False),
-        }
-    except Exception:
-        return {"address": None, "proxy_address": None, "configured": False}
+    """
+    Return OKX Agentic Wallet status: login state, EVM/Solana addresses,
+    account info, and USDC balance on Polygon.
+    Keys are TEE-secured — no private key is ever exposed.
+    """
+    info = await anyio.to_thread.run_sync(okx_wallet.get_wallet_info)
+
+    # Optionally enrich with Polygon USDC balance (non-blocking — skip on error)
+    usdc_balance: float | None = None
+    if info.get("logged_in"):
+        try:
+            usdc_balance = await anyio.to_thread.run_sync(
+                okx_wallet.get_polygon_usdc_balance
+            )
+        except Exception:
+            pass
+
+    return {
+        **info,
+        "usdc_balance_polygon": usdc_balance,
+    }
 
 
 @app.post("/api/config/auto_predict")
@@ -502,6 +634,7 @@ async def _run_prediction_bg(asset: str, dry_run: bool, model: str):
         prediction = await run_prediction(asset, model)
         prediction["entry_price"] = entry_price
         prediction["outcome"] = "PENDING"
+        prediction["dry_run"] = dry_run
         _state["assets"][asset]["latest_prediction"] = prediction
 
         with open(PREDICTIONS_FILE, "a") as f:
@@ -551,6 +684,101 @@ async def debug_auto_predict():
             "prediction_running": _state["prediction_running"].get(a, False),
         }
     return result
+
+
+@app.get("/api/portfolio")
+async def get_portfolio():
+    """Aggregate PnL stats across all assets from all resolved predictions."""
+    all_predictions = []
+    if os.path.exists(PREDICTIONS_FILE):
+        with open(PREDICTIONS_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    p = json.loads(line)
+                    asset = p.get("asset", "BTC")
+                    key = f"{asset}_{p.get('resolution_ts', 0)}"
+                    outcome_data = _outcomes.get(key)
+                    if outcome_data:
+                        p["outcome"] = outcome_data["outcome"]
+                        p["actual_direction"] = outcome_data.get("actual_direction")
+                        p["exit_price"] = outcome_data.get("exit_price")
+                    else:
+                        p.setdefault("outcome", "PENDING")
+                    all_predictions.append(p)
+                except json.JSONDecodeError:
+                    pass
+
+    all_predictions.sort(key=lambda p: p.get("timestamp", ""))
+
+    bet_amount = _state["bet_amount_usdc"]
+    by_asset: dict = {}
+    total_wins = total_losses = total_no_bet = total_pending = 0
+    real_pnl = 0.0      # only live bets that were actually placed
+    pnl_series = []     # real money trades only
+
+    for p in all_predictions:
+        asset = p.get("asset", "BTC")
+        outcome = p.get("outcome", "PENDING")
+        is_dry_run = p.get("dry_run", True)   # default True for old records without the field
+        bet_was_placed = not is_dry_run and p.get("suggested_bet") not in (None, "NO_BET")
+
+        if asset not in by_asset:
+            by_asset[asset] = {
+                "wins": 0, "losses": 0, "no_bet": 0, "pending": 0,
+                "real_pnl": 0.0, "dry_run_wins": 0, "dry_run_losses": 0,
+            }
+
+        if outcome == "WIN":
+            total_wins += 1
+            by_asset[asset]["wins"] += 1
+            if bet_was_placed:
+                real_pnl += bet_amount
+                by_asset[asset]["real_pnl"] += bet_amount
+                pnl_series.append({
+                    "ts": p.get("timestamp", ""), "asset": asset,
+                    "outcome": outcome, "pnl": round(real_pnl, 2), "dry_run": False,
+                })
+            else:
+                by_asset[asset]["dry_run_wins"] += 1
+        elif outcome == "LOSS":
+            total_losses += 1
+            by_asset[asset]["losses"] += 1
+            if bet_was_placed:
+                real_pnl -= bet_amount
+                by_asset[asset]["real_pnl"] -= bet_amount
+                pnl_series.append({
+                    "ts": p.get("timestamp", ""), "asset": asset,
+                    "outcome": outcome, "pnl": round(real_pnl, 2), "dry_run": False,
+                })
+            else:
+                by_asset[asset]["dry_run_losses"] += 1
+        elif outcome == "NO_BET":
+            total_no_bet += 1
+            by_asset[asset]["no_bet"] += 1
+        else:
+            total_pending += 1
+            by_asset[asset]["pending"] += 1
+
+    decided = total_wins + total_losses
+    win_rate = total_wins / decided if decided > 0 else None
+
+    return {
+        "stats": {
+            "total": len(all_predictions),
+            "wins": total_wins,
+            "losses": total_losses,
+            "no_bet": total_no_bet,
+            "pending": total_pending,
+            "win_rate": round(win_rate, 4) if win_rate is not None else None,
+            "real_pnl": round(real_pnl, 2),
+            "bet_amount": bet_amount,
+        },
+        "by_asset": by_asset,
+        "pnl_series": pnl_series,
+    }
 
 
 @app.get("/api/status")

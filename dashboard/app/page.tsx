@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useCallback } from "react";
+import Link from "next/link";
 
 const API = "http://localhost:8000/api";
 const ASSETS = ["BTC", "ETH", "SOL"] as const;
@@ -109,6 +110,26 @@ type Status = {
 };
 
 type Models = { available: string[]; selected: string };
+
+type PnlPoint = { ts: string; asset: string; outcome: string; pnl: number };
+
+type Portfolio = {
+  stats: {
+    total: number;
+    wins: number;
+    losses: number;
+    no_bet: number;
+    pending: number;
+    win_rate: number | null;
+    real_pnl: number;
+    bet_amount: number;
+  };
+  by_asset: Record<string, {
+    wins: number; losses: number; no_bet: number; pending: number;
+    real_pnl: number; dry_run_wins: number; dry_run_losses: number;
+  }>;
+  pnl_series: PnlPoint[];
+};
 
 // ──────────────────────────────────────────────
 // UI primitives
@@ -439,11 +460,285 @@ function HistoryPanel({ predictions, asset }: { predictions: Prediction[]; asset
 }
 
 // ──────────────────────────────────────────────
+// Portfolio panel
+// ──────────────────────────────────────────────
+
+function PnlChart({ series }: { series: PnlPoint[] }) {
+  if (series.length === 0) {
+    return <div className="text-zinc-600 text-xs text-center py-8">No resolved bets yet — chart will appear here.</div>;
+  }
+
+  const W = 600;
+  const H = 120;
+  const PAD = { top: 12, right: 16, bottom: 24, left: 48 };
+  const innerW = W - PAD.left - PAD.right;
+  const innerH = H - PAD.top - PAD.bottom;
+
+  // Include zero as starting point
+  const allPnl = [0, ...series.map(p => p.pnl)];
+  const minPnl = Math.min(...allPnl);
+  const maxPnl = Math.max(...allPnl);
+  const range = maxPnl - minPnl || 1;
+
+  const toX = (i: number, total: number) => PAD.left + (i / Math.max(total - 1, 1)) * innerW;
+  const toY = (v: number) => PAD.top + ((maxPnl - v) / range) * innerH;
+
+  // Points including origin
+  const points = [{ pnl: 0, ts: "", asset: "", outcome: "" }, ...series];
+  const polyline = points
+    .map((p, i) => `${toX(i, points.length)},${toY(p.pnl)}`)
+    .join(" ");
+
+  // Zero line y
+  const zeroY = toY(0);
+  const lastPnl = series[series.length - 1].pnl;
+  const isPositive = lastPnl >= 0;
+
+  // Grid lines: pick 3 horizontal ticks
+  const ticks = [minPnl, (minPnl + maxPnl) / 2, maxPnl].map(v => Math.round(v * 100) / 100);
+
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto" style={{ maxHeight: 140 }}>
+      {/* Grid */}
+      {ticks.map((v, i) => (
+        <g key={i}>
+          <line x1={PAD.left} x2={W - PAD.right} y1={toY(v)} y2={toY(v)} stroke="#27272a" strokeWidth="1" />
+          <text x={PAD.left - 4} y={toY(v) + 4} textAnchor="end" fontSize="9" fill="#52525b">
+            {v >= 0 ? `+$${v.toFixed(2)}` : `-$${Math.abs(v).toFixed(2)}`}
+          </text>
+        </g>
+      ))}
+
+      {/* Zero line */}
+      {minPnl < 0 && maxPnl > 0 && (
+        <line x1={PAD.left} x2={W - PAD.right} y1={zeroY} y2={zeroY} stroke="#52525b" strokeWidth="1" strokeDasharray="3,3" />
+      )}
+
+      {/* Fill area */}
+      <defs>
+        <linearGradient id="pnlGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={isPositive ? "#22c55e" : "#ef4444"} stopOpacity="0.25" />
+          <stop offset="100%" stopColor={isPositive ? "#22c55e" : "#ef4444"} stopOpacity="0.03" />
+        </linearGradient>
+      </defs>
+      <polygon
+        points={`${PAD.left},${toY(0)} ${polyline} ${toX(points.length - 1, points.length)},${toY(0)}`}
+        fill="url(#pnlGrad)"
+      />
+
+      {/* Line */}
+      <polyline points={polyline} fill="none" stroke={isPositive ? "#22c55e" : "#ef4444"} strokeWidth="1.5" strokeLinejoin="round" />
+
+      {/* Dots for each resolved bet */}
+      {series.map((p, i) => (
+        <circle
+          key={i}
+          cx={toX(i + 1, points.length)}
+          cy={toY(p.pnl)}
+          r="2.5"
+          fill={p.outcome === "WIN" ? "#22c55e" : "#ef4444"}
+        >
+          <title>{p.ts.slice(0, 19)} {p.asset} {p.outcome} → ${p.pnl.toFixed(2)}</title>
+        </circle>
+      ))}
+
+      {/* X-axis label: first and last timestamp */}
+      {series.length >= 1 && (
+        <>
+          <text x={toX(1, points.length)} y={H - 4} textAnchor="middle" fontSize="8" fill="#52525b">
+            {series[0].ts.slice(11, 16)}
+          </text>
+          {series.length > 1 && (
+            <text x={toX(points.length - 1, points.length)} y={H - 4} textAnchor="middle" fontSize="8" fill="#52525b">
+              {series[series.length - 1].ts.slice(11, 16)}
+            </text>
+          )}
+        </>
+      )}
+    </svg>
+  );
+}
+
+function PortfolioPanel({ portfolio }: { portfolio: Portfolio | null }) {
+  if (!portfolio?.stats) {
+    return (
+      <Card title="Portfolio · PnL Dashboard">
+        <div className="text-zinc-500 text-sm">Loading portfolio data...</div>
+      </Card>
+    );
+  }
+
+  const { stats, by_asset, pnl_series } = portfolio;
+  const realPnl = stats.real_pnl ?? 0;
+  const decided = (stats.wins ?? 0) + (stats.losses ?? 0);
+  const realPnlColor = realPnl > 0 ? "text-green-400" : realPnl < 0 ? "text-red-400" : "text-zinc-300";
+  const winRatePct = stats.win_rate != null ? (stats.win_rate * 100).toFixed(1) : "—";
+  const noLiveBets = pnl_series.length === 0;
+
+  return (
+    <div className="space-y-4">
+      {/* Summary stats */}
+      <Card title="Portfolio · PnL Summary">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-4">
+          {/* Real PnL — only live bets */}
+          <div className="bg-zinc-800/60 rounded-lg p-3 text-center">
+            <div className="text-xs text-zinc-500 mb-1">Real PnL</div>
+            {noLiveBets ? (
+              <>
+                <div className="text-lg font-bold text-zinc-600">$0.00</div>
+                <div className="text-xs text-yellow-600">dry run only</div>
+              </>
+            ) : (
+              <>
+                <div className={`text-2xl font-bold ${realPnlColor}`}>
+                  {realPnl >= 0 ? "+" : ""}${realPnl.toFixed(2)}
+                </div>
+                <div className="text-xs text-zinc-600">${stats.bet_amount ?? 0}/bet · live</div>
+              </>
+            )}
+          </div>
+
+          {/* Prediction accuracy (all runs including dry run) */}
+          <div className="bg-zinc-800/60 rounded-lg p-3 text-center">
+            <div className="text-xs text-zinc-500 mb-1">Accuracy</div>
+            <div className={`text-2xl font-bold ${stats.win_rate !== null && stats.win_rate >= 0.5 ? "text-green-400" : "text-red-400"}`}>
+              {winRatePct}{stats.win_rate !== null ? "%" : ""}
+            </div>
+            <div className="text-xs text-zinc-600">{decided} decided</div>
+          </div>
+
+          <div className="bg-zinc-800/60 rounded-lg p-3 text-center">
+            <div className="text-xs text-zinc-500 mb-1">Correct / Wrong</div>
+            <div className="text-2xl font-bold">
+              <span className="text-green-400">{stats.wins ?? 0}</span>
+              <span className="text-zinc-600"> / </span>
+              <span className="text-red-400">{stats.losses ?? 0}</span>
+            </div>
+            <div className="text-xs text-zinc-600">{stats.no_bet ?? 0} skipped</div>
+          </div>
+
+          <div className="bg-zinc-800/60 rounded-lg p-3 text-center">
+            <div className="text-xs text-zinc-500 mb-1">Total Predictions</div>
+            <div className="text-2xl font-bold text-zinc-200">{stats.total ?? 0}</div>
+            <div className="text-xs text-zinc-600">{stats.pending ?? 0} pending</div>
+          </div>
+        </div>
+
+        {/* Cumulative real PnL chart */}
+        <div>
+          <div className="text-xs text-zinc-500 mb-2">
+            Cumulative real PnL over time
+            {noLiveBets && <span className="ml-2 text-yellow-600">(no live bets yet — switch off DRY RUN to trade)</span>}
+          </div>
+          <PnlChart series={pnl_series} />
+        </div>
+      </Card>
+
+      {/* Per-asset breakdown */}
+      <Card title="Accuracy by Asset">
+        {Object.keys(by_asset).length === 0 ? (
+          <div className="text-zinc-600 text-sm">No data yet.</div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            {ASSETS.map(asset => {
+              const d = by_asset[asset];
+              if (!d) return null;
+              const dRealPnl = d.real_pnl ?? 0;
+              const assetDecided = (d.wins ?? 0) + (d.losses ?? 0);
+              const assetWinRate = assetDecided > 0 ? ((d.wins ?? 0) / assetDecided * 100).toFixed(0) : "—";
+              const accent = ASSET_COLORS[asset].accent;
+              const pColor = dRealPnl > 0 ? "text-green-400" : dRealPnl < 0 ? "text-red-400" : "text-zinc-400";
+              return (
+                <div key={asset} className="bg-zinc-800/50 border border-zinc-700/50 rounded-lg p-3">
+                  <div className={`text-sm font-bold mb-2 ${accent}`}>{asset}</div>
+                  <div className="space-y-1 text-xs">
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">Real PnL</span>
+                      <span className={`font-bold ${pColor}`}>
+                        {dRealPnl !== 0 ? `${dRealPnl >= 0 ? "+" : ""}$${dRealPnl.toFixed(2)}` : <span className="text-zinc-600">dry run</span>}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">Accuracy</span>
+                      <span className={assetDecided > 0 && d.wins / assetDecided >= 0.5 ? "text-green-400" : "text-red-400"}>
+                        {assetWinRate}{assetDecided > 0 ? "%" : ""}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-zinc-500">Correct / Wrong</span>
+                      <span><span className="text-green-400">{d.wins}</span> / <span className="text-red-400">{d.losses}</span></span>
+                    </div>
+                    {(d.dry_run_wins + d.dry_run_losses) > 0 && (
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">Dry run W/L</span>
+                        <span className="text-zinc-500">{d.dry_run_wins} / {d.dry_run_losses}</span>
+                      </div>
+                    )}
+                    {d.pending > 0 && (
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">Pending</span>
+                        <span className="text-yellow-500">{d.pending}</span>
+                      </div>
+                    )}
+                    {assetDecided > 0 && (
+                      <div className="mt-1.5 bg-zinc-700 rounded-full h-1.5 overflow-hidden">
+                        <div
+                          className="bg-green-500 h-1.5 rounded-full"
+                          style={{ width: `${(d.wins / assetDecided) * 100}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Card>
+
+      {/* Recent live bets */}
+      {pnl_series.length > 0 && (
+        <Card title="Live Bets · Real PnL">
+          <div className="overflow-auto max-h-48">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-zinc-500 border-b border-zinc-800">
+                  <th className="text-left pb-1.5">Time</th>
+                  <th className="text-left pb-1.5">Asset</th>
+                  <th className="text-left pb-1.5">Result</th>
+                  <th className="text-right pb-1.5">Cumul. PnL</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...pnl_series].reverse().slice(0, 30).map((p, i) => (
+                  <tr key={i} className="border-b border-zinc-800/40 hover:bg-zinc-800/30">
+                    <td className="py-1 text-zinc-500">{p.ts.slice(11, 19)}</td>
+                    <td className={`py-1 font-bold ${ASSET_COLORS[p.asset as Asset]?.accent ?? "text-zinc-300"}`}>{p.asset}</td>
+                    <td className={`py-1 font-semibold ${p.outcome === "WIN" ? "text-green-400" : "text-red-400"}`}>
+                      {p.outcome === "WIN" ? "WIN ✓" : "LOSS ✗"}
+                    </td>
+                    <td className={`py-1 text-right font-mono ${p.pnl >= 0 ? "text-green-400" : "text-red-400"}`}>
+                      {p.pnl >= 0 ? "+" : ""}${p.pnl.toFixed(2)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// ──────────────────────────────────────────────
 // Main page
 // ──────────────────────────────────────────────
 
 export default function Dashboard() {
-  const [activeAsset, setActiveAsset] = useState<Asset>("BTC");
+  const [activeTab, setActiveTab] = useState<Asset | "PORTFOLIO">("BTC");
+  const activeAsset: Asset = activeTab === "PORTFOLIO" ? "BTC" : activeTab;
+  const [portfolio, setPortfolio] = useState<Portfolio | null>(null);
   const [markets, setMarkets] = useState<Record<Asset, Market | null>>({ BTC: null, ETH: null, SOL: null });
   const [prices, setPrices] = useState<Record<Asset, PriceData | null>>({ BTC: null, ETH: null, SOL: null });
   const [signalsMap, setSignalsMap] = useState<Record<Asset, Signals | null>>({ BTC: null, ETH: null, SOL: null });
@@ -451,13 +746,14 @@ export default function Dashboard() {
   const [status, setStatus] = useState<Status | null>(null);
   const [models, setModels] = useState<Models | null>(null);
   const [dryRun, setDryRun] = useState(true);
+  const [setupReady, setSetupReady] = useState<boolean | null>(null);
   const [countdown, setCountdown] = useState(0);
   const [lastRefresh, setLastRefresh] = useState("—");
   const [apiError, setApiError] = useState(false);
   const [refreshInterval, setRefreshInterval] = useState(5);
   const [autoPredict, setAutoPredict] = useState(false);
   const [autoPredictOffset, setAutoPredictOffset] = useState(90);
-  const [wallet, setWallet] = useState<{ address: string | null; proxy_address: string | null; configured: boolean } | null>(null);
+  const [wallet, setWallet] = useState<{ address: string | null; evm_address: string | null; proxy_address: string | null; configured: boolean; logged_in?: boolean; account_name?: string | null; provider?: string } | null>(null);
   const [betAmount, setBetAmount] = useState(2);
   const [llmEnabled, setLlmEnabled] = useState(true);
   const [minConfidence, setMinConfidence] = useState(0.65);
@@ -469,10 +765,11 @@ export default function Dashboard() {
 
   const fetchAll = useCallback(async () => {
     try {
-      const [stat, mods, walletData, ...assetData] = await Promise.all([
+      const [stat, mods, walletData, portfolioData, ...assetData] = await Promise.all([
         fetch(`${API}/status`).then(r => r.json()),
         fetch(`${API}/models`).then(r => r.json()),
         fetch(`${API}/wallet`).then(r => r.json()),
+        fetch(`${API}/portfolio`).then(r => r.json()),
         // BTC
         fetch(`${API}/market/BTC`).then(r => r.json()),
         fetch(`${API}/price/BTC`).then(r => r.json()),
@@ -493,6 +790,7 @@ export default function Dashboard() {
       setStatus(stat);
       setModels(mods);
       setWallet(walletData);
+      setPortfolio(portfolioData);
       if (stat?.refresh_interval) setRefreshInterval(stat.refresh_interval);
       if (stat?.auto_predict !== undefined) setAutoPredict(stat.auto_predict);
       if (stat?.auto_predict_offset) setAutoPredictOffset(stat.auto_predict_offset);
@@ -521,6 +819,11 @@ export default function Dashboard() {
     const t = setInterval(fetchAll, refreshInterval * 1000);
     return () => clearInterval(t);
   }, [fetchAll, refreshInterval]);
+
+  // Check setup once on mount (slow endpoint — don't poll)
+  useEffect(() => {
+    fetch(`${API}/setup`).then(r => r.json()).then(d => setSetupReady(d?.ready ?? false)).catch(() => {});
+  }, []);
 
   useEffect(() => {
     const tick = () => {
@@ -584,9 +887,20 @@ export default function Dashboard() {
   const secs = Math.floor(countdown % 60);
   const running = status?.prediction_running?.[activeAsset] ?? false;
   const latestPred = status?.latest_predictions?.[activeAsset] ?? null;
+  const showPortfolio = activeTab === "PORTFOLIO";
 
   return (
     <div className="min-h-screen p-4 max-w-7xl mx-auto">
+      {/* Setup warning banner */}
+      {setupReady === false && (
+        <div className="flex items-center justify-between bg-yellow-900/20 border border-yellow-700/50 rounded-lg px-4 py-2.5 mb-4 text-xs">
+          <span className="text-yellow-300">Setup incomplete — wallet, API key, or USDC balance missing.</span>
+          <Link href="/setup" className="ml-4 px-2.5 py-1 bg-yellow-700/40 hover:bg-yellow-700/60 border border-yellow-600 rounded text-yellow-200 font-bold transition-colors whitespace-nowrap">
+            Open Setup →
+          </Link>
+        </div>
+      )}
+
       {/* Header */}
       <div className="flex items-center justify-between mb-4">
         <div>
@@ -596,6 +910,21 @@ export default function Dashboard() {
 
         <div className="flex items-center gap-3 flex-wrap justify-end">
           {apiError && <Badge color="red">API Offline</Badge>}
+
+          {/* Setup link */}
+          <Link
+            href="/setup"
+            className={`px-2 py-1 rounded text-xs font-bold border transition-colors ${
+              setupReady === true
+                ? "bg-green-900/30 border-green-700 text-green-400"
+                : setupReady === false
+                ? "bg-yellow-900/30 border-yellow-700 text-yellow-400"
+                : "bg-zinc-800 border-zinc-700 text-zinc-500"
+            }`}
+            title="Setup & onboarding"
+          >
+            {setupReady === true ? "✓ Setup" : setupReady === false ? "⚠ Setup" : "Setup"}
+          </Link>
 
           {/* LLM enable/disable toggle */}
           <button
@@ -699,13 +1028,15 @@ export default function Dashboard() {
             {dryRun ? "DRY RUN" : "LIVE"}
           </button>
 
-          <button
-            onClick={runPrediction}
-            disabled={running || !llmEnabled || !assetConfig[activeAsset].predict}
-            className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 disabled:bg-zinc-700 disabled:text-zinc-500 rounded text-sm font-bold transition-colors"
-          >
-            {running ? "Running..." : `Predict ${activeAsset}`}
-          </button>
+          {!showPortfolio && (
+            <button
+              onClick={runPrediction}
+              disabled={running || !llmEnabled || !assetConfig[activeAsset].predict}
+              className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 disabled:bg-zinc-700 disabled:text-zinc-500 rounded text-sm font-bold transition-colors"
+            >
+              {running ? "Running..." : `Predict ${activeAsset}`}
+            </button>
+          )}
 
           <div className="text-xs text-zinc-600">{lastRefresh}</div>
         </div>
@@ -714,12 +1045,12 @@ export default function Dashboard() {
       {/* Asset tabs */}
       <div className="flex gap-1 mb-4 border-b border-zinc-800">
         {ASSETS.map(asset => {
-          const isActive = asset === activeAsset;
+          const isActive = activeTab === asset;
           const { tab } = ASSET_COLORS[asset];
           return (
             <button
               key={asset}
-              onClick={() => setActiveAsset(asset)}
+              onClick={() => setActiveTab(asset)}
               className={`px-4 py-2 text-sm font-bold border-b-2 transition-colors ${
                 isActive
                   ? tab
@@ -733,47 +1064,71 @@ export default function Dashboard() {
             </button>
           );
         })}
+        {/* Portfolio tab */}
+        <button
+          onClick={() => setActiveTab("PORTFOLIO")}
+          className={`px-4 py-2 text-sm font-bold border-b-2 transition-colors ml-auto ${
+            activeTab === "PORTFOLIO"
+              ? "border-teal-500 text-teal-400"
+              : "border-transparent text-zinc-500 hover:text-zinc-300"
+          }`}
+        >
+          PORTFOLIO
+          {portfolio?.stats?.real_pnl !== undefined && portfolio.stats.real_pnl !== 0 && (
+            <span className={`ml-1.5 text-xs font-mono ${portfolio.stats.real_pnl > 0 ? "text-green-400" : "text-red-400"}`}>
+              {portfolio.stats.real_pnl > 0 ? "+" : ""}${portfolio.stats.real_pnl.toFixed(2)}
+            </span>
+          )}
+        </button>
       </div>
 
-      {/* Per-asset config row */}
-      <div className="flex gap-4 mb-4 px-1">
-        {ASSETS.map(asset => {
-          const cfg = assetConfig[asset];
-          const accent = ASSET_COLORS[asset].accent;
-          return (
-            <div key={asset} className="flex items-center gap-1.5">
-              <span className={`text-xs font-bold ${accent}`}>{asset}</span>
-              <button
-                onClick={() => toggleAssetConfig(asset, "predict", !cfg.predict)}
-                className={`px-1.5 py-0.5 rounded text-xs font-medium border transition-colors ${cfg.predict ? "bg-blue-900/30 border-blue-700 text-blue-400" : "bg-zinc-800 border-zinc-700 text-zinc-600 line-through"}`}
-                title={`${asset} predictions ${cfg.predict ? "enabled" : "disabled"}`}
-              >
-                PREDICT
-              </button>
-              <button
-                onClick={() => toggleAssetConfig(asset, "trade", !cfg.trade)}
-                className={`px-1.5 py-0.5 rounded text-xs font-medium border transition-colors ${cfg.trade ? "bg-green-900/30 border-green-700 text-green-400" : "bg-zinc-800 border-zinc-700 text-zinc-600 line-through"}`}
-                title={`${asset} trading ${cfg.trade ? "enabled" : "disabled"}`}
-              >
-                TRADE
-              </button>
-            </div>
-          );
-        })}
-      </div>
+      {/* Per-asset config row (hidden on portfolio tab) */}
+      {!showPortfolio && (
+        <div className="flex gap-4 mb-4 px-1">
+          {ASSETS.map(asset => {
+            const cfg = assetConfig[asset];
+            const accent = ASSET_COLORS[asset].accent;
+            return (
+              <div key={asset} className="flex items-center gap-1.5">
+                <span className={`text-xs font-bold ${accent}`}>{asset}</span>
+                <button
+                  onClick={() => toggleAssetConfig(asset, "predict", !cfg.predict)}
+                  className={`px-1.5 py-0.5 rounded text-xs font-medium border transition-colors ${cfg.predict ? "bg-blue-900/30 border-blue-700 text-blue-400" : "bg-zinc-800 border-zinc-700 text-zinc-600 line-through"}`}
+                  title={`${asset} predictions ${cfg.predict ? "enabled" : "disabled"}`}
+                >
+                  PREDICT
+                </button>
+                <button
+                  onClick={() => toggleAssetConfig(asset, "trade", !cfg.trade)}
+                  className={`px-1.5 py-0.5 rounded text-xs font-medium border transition-colors ${cfg.trade ? "bg-green-900/30 border-green-700 text-green-400" : "bg-zinc-800 border-zinc-700 text-zinc-600 line-through"}`}
+                  title={`${asset} trading ${cfg.trade ? "enabled" : "disabled"}`}
+                >
+                  TRADE
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
-      {/* Grid for active asset */}
-      <div className="grid grid-cols-2 gap-4 mb-4">
-        <PricePanel data={prices[activeAsset]} asset={activeAsset} />
-        <MarketPanel market={markets[activeAsset]} asset={activeAsset} />
-      </div>
+      {showPortfolio ? (
+        <PortfolioPanel portfolio={portfolio} />
+      ) : (
+        <>
+          {/* Grid for active asset */}
+          <div className="grid grid-cols-2 gap-4 mb-4">
+            <PricePanel data={prices[activeAsset]} asset={activeAsset} />
+            <MarketPanel market={markets[activeAsset]} asset={activeAsset} />
+          </div>
 
-      <div className="grid grid-cols-2 gap-4 mb-4">
-        <SignalsPanel signals={signalsMap[activeAsset]} />
-        <PredictionPanel prediction={latestPred} running={running} asset={activeAsset} />
-      </div>
+          <div className="grid grid-cols-2 gap-4 mb-4">
+            <SignalsPanel signals={signalsMap[activeAsset]} />
+            <PredictionPanel prediction={latestPred} running={running} asset={activeAsset} />
+          </div>
 
-      <HistoryPanel predictions={predictions[activeAsset]} asset={activeAsset} />
+          <HistoryPanel predictions={predictions[activeAsset]} asset={activeAsset} />
+        </>
+      )}
 
       {/* Footer */}
       <div className="mt-4 text-center text-xs text-zinc-700 space-y-1">
@@ -784,10 +1139,15 @@ export default function Dashboard() {
           Model: {status?.selected_model?.replace("claude-", "") ?? "—"}
         </div>
         <div className="font-mono">
-          {wallet?.configured && (wallet.proxy_address || wallet.address)
-            ? <>Wallet: <span className="text-zinc-500">{wallet.proxy_address ?? wallet.address}</span></>
-            : <span className="text-zinc-700">Wallet: not configured</span>
-          }
+          {(() => {
+            const addr = wallet?.evm_address ?? wallet?.proxy_address ?? wallet?.address;
+            const short = addr ? `${addr.slice(0, 6)}…${addr.slice(-4)}` : null;
+            if (wallet?.logged_in && addr) return (
+              <>Wallet: <span className="text-zinc-400">{wallet.account_name}</span>{" · "}<span className="text-zinc-500" title={addr}>{short}</span></>
+            );
+            if (wallet?.configured) return <span className="text-yellow-600">Wallet: {wallet.account_name ?? "connected"}</span>;
+            return <span className="text-zinc-700">Wallet: not configured</span>;
+          })()}
         </div>
       </div>
     </div>

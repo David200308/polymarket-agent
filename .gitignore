@@ -44,9 +44,10 @@ __pycache__/
 venv/
 *.pyc
 
-.claude/
 CLAUDE.md
 AGENTS.md
 
 predictions.jsonl
 outcomes.json
+
+settings.local.json

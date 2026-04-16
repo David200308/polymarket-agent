@@ -4,8 +4,16 @@ from dotenv import load_dotenv
 load_dotenv()
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-# Trading auth is handled by the polymarket CLI (its own keystore).
-# CLOB REST API price data is public — no credentials needed.
+
+# ── Wallet ──────────────────────────────────────────────────────────────────
+# OKX Agentic Wallet (TEE-backed) is the primary wallet.
+# Authenticate with: onchainos wallet login <email>
+#
+# Optional OKX API key for higher rate limits on onchainos CLI calls.
+OKX_API_KEY = os.getenv("OKX_API_KEY", "")
+
+# Legacy: raw private key fallback (not recommended).
+PRIVATE_KEY = os.getenv("PRIVATE_KEY", "")
 
 ENABLE_TRADING = os.getenv("ENABLE_TRADING", "false").lower() == "true"
 BET_AMOUNT_USDC = float(os.getenv("BET_AMOUNT_USDC", "2.0"))
